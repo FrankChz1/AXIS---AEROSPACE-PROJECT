@@ -6,7 +6,8 @@ import csv
 import os
 from flask import Flask, jsonify, render_template_string
 
-app = Flask(__name__)
+# Añadimos soporte para archivos estáticos (para poder mostrar la imagen guardada)
+app = Flask(__name__, static_folder='static')
 
 # ==========================================
 # CONFIGURACIÓN DE LA MISIÓN
@@ -15,11 +16,22 @@ PUERTO = 'COM10'
 BAUDIOS = 115200
 ARCHIVO_CSV = 'registro_vuelo.csv'
 
-# Estructura de datos global
+# Directorio para guardar las imágenes entrantes
+DIRECTORIO_IMAGENES = 'static/capturas'
+if not os.path.exists(DIRECTORIO_IMAGENES):
+    os.makedirs(DIRECTORIO_IMAGENES)
+
+# Variables globales para la recepción de imagen
+buffer_imagen = bytearray()
+recibiendo_foto = False
+
+# Estructura de datos global ampliada
 datos_sensor = {
     "temp": 0.0, "pres": 0.0, "alt": 0.0, 
     "ax": 0.0, "ay": 0.0, "az": 0.0,
-    "gx": 0.0, "gy": 0.0, "gz": 0.0
+    "gx": 0.0, "gy": 0.0, "gz": 0.0,
+    "cam_status": "WAITING",  # Estados: WAITING, RECEIVING, READY
+    "img_path": ""
 }
 
 # ==========================================
@@ -44,8 +56,8 @@ def guardar_en_csv(datos):
         ])
 
 def leer_arduino():
-    """Hilo secundario que lee constantemente el puerto serial."""
-    global datos_sensor
+    """Hilo secundario que lee constantemente el puerto serial, diferenciando texto e imágenes."""
+    global datos_sensor, buffer_imagen, recibiendo_foto
     inicializar_csv()
     
     try:
@@ -57,18 +69,51 @@ def leer_arduino():
         
         while True:
             if arduino.in_waiting > 0:
-                linea = arduino.readline().decode('utf-8', errors='ignore').strip()
-                if linea:
-                    try:
-                        # Convertimos a diccionario y actualizamos la variable global
-                        datos_nuevos = json.loads(linea)
-                        datos_sensor = datos_nuevos
+                # Leemos como crudo (bytes) para no romper la imagen
+                linea_raw = arduino.readline()
+                
+                # --- DETECCIÓN DE COMANDOS DE IMAGEN ---
+                if b"IMG_START" in linea_raw:
+                    print("📸 Iniciando recepción de imagen...")
+                    buffer_imagen = bytearray()
+                    recibiendo_foto = True
+                    datos_sensor["cam_status"] = "RECEIVING"
+                    continue
+                
+                if b"IMG_END" in linea_raw:
+                    nombre_foto = f"captura_{int(time.time())}.jpg"
+                    ruta_completa = os.path.join(DIRECTORIO_IMAGENES, nombre_foto)
+                    
+                    with open(ruta_completa, "wb") as f:
+                        f.write(buffer_imagen)
                         
-                        # Guardamos en la caja negra (CSV)
-                        guardar_en_csv(datos_nuevos)
-                    except json.JSONDecodeError:
-                        pass # Ignoramos tramas de datos corruptas
-            time.sleep(0.05) 
+                    print(f"✅ Imagen guardada exitosamente: {nombre_foto}")
+                    datos_sensor["cam_status"] = "READY"
+                    datos_sensor["img_path"] = f"/{DIRECTORIO_IMAGENES}/{nombre_foto}"
+                    recibiendo_foto = False
+                    continue
+
+                # --- PROCESAMIENTO DE DATOS ---
+                if recibiendo_foto:
+                    # Acumular bytes de la foto
+                    buffer_imagen.extend(linea_raw)
+                else:
+                    # Procesar telemetría normal en JSON
+                    linea_texto = linea_raw.decode('utf-8', errors='ignore').strip()
+                    if linea_texto:
+                        try:
+                            datos_nuevos = json.loads(linea_texto)
+                            
+                            # Actualizamos los valores numéricos sin sobreescribir el estado de la cámara
+                            for clave in ["temp", "pres", "alt", "ax", "ay", "az", "gx", "gy", "gz"]:
+                                if clave in datos_nuevos:
+                                    datos_sensor[clave] = datos_nuevos[clave]
+                                    
+                            guardar_en_csv(datos_sensor)
+                        except json.JSONDecodeError:
+                            pass # Ignoramos tramas de datos corruptas
+                            
+            time.sleep(0.01) # Acelerado para mejor recepción de imagen
             
     except serial.SerialException as e:
         print(f"\n❌ Error Crítico de Conexión: {e}")
@@ -105,20 +150,29 @@ HTML_TEMPLATE = """
         
         /* Ocultar pestañas no activas */
         .tab-content { display: none; }
-        .tab-content.active { display: block; }
+        .tab-content.active { display: block; animation: fadeIn 0.3s ease-in; }
+        @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
         
-        /* Evitar subrayados de altitud y presion en móviles (telephone format detection) */
+        /* Evitar subrayados de altitud y presion en móviles */
         span[id$="alt"], span[id$="pres"] { text-decoration: none !important; color: inherit !important; }
         
         /* Estilos generales modernos */
         body { -webkit-user-select: none; user-select: none; }
         .no-select { user-select: none; }
+        
+        /* Efecto de escaneo para la cámara */
+        .scan-line {
+            width: 100%; height: 2px; background: rgba(0, 255, 255, 0.5);
+            position: absolute; top: 0; left: 0;
+            box-shadow: 0 0 15px #00ffff;
+            animation: scan 2s linear infinite;
+        }
+        @keyframes scan { 0% { top: 0; } 100% { top: 100%; } }
     </style>
 </head>
 <body class="bg-[#0b1120] text-slate-300 min-h-screen flex flex-col md:flex-row">
 
     <nav class="w-full md:w-72 bg-[#0f172a] border-b md:border-b-0 md:border-r border-slate-700 p-4 md:p-5 flex flex-col shadow-2xl z-10">
-        
         <div class="mb-6 text-center md:text-left no-select">
             <h1 class="text-3xl md:text-4xl font-extrabold text-white uppercase tracking-wider">AXIS<span class="text-utec-gold">TEAM</span></h1>
             <div class="flex flex-col items-center md:items-start text-sm md:text-base font-bold tracking-wider mt-1">
@@ -138,6 +192,9 @@ HTML_TEMPLATE = """
             </button>
             <button onclick="switchTab('graficas')" id="btn-graficas" class="nav-btn w-full text-left px-4 py-3 rounded-xl hover:bg-slate-800 text-slate-400 transition-all whitespace-nowrap">
                 📈 Gráficas de Vuelo
+            </button>
+            <button onclick="switchTab('recepcion')" id="btn-recepcion" class="nav-btn w-full text-left px-4 py-3 rounded-xl hover:bg-slate-800 text-slate-400 transition-all whitespace-nowrap">
+                📷 Recepción Imagen
             </button>
             <button onclick="switchTab('gps')" id="btn-gps" class="nav-btn w-full text-left px-4 py-3 rounded-lg hover:bg-slate-800 transition-all text-slate-500 whitespace-nowrap">
                 🌍 Mapa / GPS
@@ -223,6 +280,41 @@ HTML_TEMPLATE = """
             </div>
         </div>
 
+        <div id="recepcion" class="tab-content">
+            <h3 class="text-2xl font-bold text-white mb-6 border-b border-slate-700 pb-2">Sistema de Adquisición Visual</h3>
+            <div class="max-w-4xl mx-auto bg-slate-800/30 p-8 rounded-3xl border border-slate-700 backdrop-blur-md shadow-lg">
+                <div class="relative aspect-video bg-black rounded-xl overflow-hidden border-2 border-slate-600 shadow-inner flex items-center justify-center">
+                    
+                    <div id="img-waiting" class="text-center z-10">
+                        <div class="mb-4 inline-block p-6 bg-slate-900/80 rounded-full border border-slate-700 animate-pulse">
+                            <span class="text-6xl opacity-80">📷</span>
+                        </div>
+                        <h4 class="text-xl font-bold text-slate-400 tracking-[0.2em] uppercase">Esperando Captura...</h4>
+                    </div>
+
+                    <img id="flight-image" src="" class="hidden w-full h-full object-cover">
+                    <div id="scan-line" class="scan-line hidden"></div>
+                    
+                    <div class="absolute top-4 left-4 text-[10px] data-font text-emerald-400 bg-black/60 p-2 rounded border border-emerald-500/30">
+                        AXIS TEAM<br>ALT: <span id="cam-alt">0.0</span>m
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-4 mt-6">
+                    <div class="bg-slate-900 p-4 rounded-lg border border-slate-700 text-center">
+                        <span class="block text-[10px] text-slate-500 uppercase font-bold">Estado del Enlace Visual</span>
+                        <span id="cam-status-label" class="text-slate-400 text-sm font-bold uppercase">En Espera</span>
+                    </div>
+                    <div class="bg-slate-900 p-4 rounded-lg border border-slate-700 text-center">
+                        <span class="block text-[10px] text-slate-500 uppercase font-bold">Progreso RX</span>
+                        <div class="w-full bg-slate-800 h-2 rounded-full mt-2">
+                            <div id="rx-bar" class="bg-utec-gold h-full rounded-full transition-all duration-500" style="width: 0%"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <div id="gps" class="tab-content">
             <div class="flex flex-col items-center justify-center h-64 text-slate-500 bg-slate-800/20 rounded-2xl border border-dashed border-slate-700 p-6 text-center">
                 <span class="text-5xl md:text-6xl mb-4 opacity-50">🛰️</span>
@@ -291,11 +383,10 @@ HTML_TEMPLATE = """
 
         // --- Bucle de Actualización de Datos ---
         let tiempo = 0;
-        const maxPuntosGrafica = window.innerWidth < 768 ? 30 : 60; // Menos puntos en celular para no saturar
+        const maxPuntosGrafica = window.innerWidth < 768 ? 30 : 60;
 
         async function obtenerDatos() {
             try {
-                // Pedimos los datos a la API de Flask
                 const respuesta = await fetch('/api/datos');
                 const data = await respuesta.json();
                 
@@ -312,11 +403,40 @@ HTML_TEMPLATE = """
                 document.getElementById('gy').innerText = data.gy.toFixed(2);
                 document.getElementById('gz').innerText = data.gz.toFixed(2);
 
-                // 2. Actualizar Gráfica de Altitud
+                // 2. Lógica y animaciones del Panel de Imagen
+                if (data.cam_status === "RECEIVING") {
+                    document.getElementById('img-waiting').classList.add('hidden');
+                    document.getElementById('scan-line').classList.remove('hidden');
+                    document.getElementById('flight-image').classList.add('hidden');
+                    document.getElementById('cam-status-label').innerText = "Recibiendo...";
+                    document.getElementById('cam-status-label').className = "text-yellow-400 text-sm font-bold uppercase";
+                    document.getElementById('rx-bar').style.width = "50%"; // Animación de barra a la mitad
+                } else if (data.cam_status === "READY" && data.img_path !== "") {
+                    document.getElementById('img-waiting').classList.add('hidden');
+                    document.getElementById('scan-line').classList.add('hidden');
+                    
+                    // Solo recargar la imagen si cambió la ruta (el timestamp asegura que esquiva la caché)
+                    let currentSrc = document.getElementById('flight-image').getAttribute('src');
+                    if (!currentSrc || !currentSrc.includes(data.img_path)) {
+                        document.getElementById('flight-image').src = data.img_path + "?t=" + new Date().getTime();
+                    }
+                    
+                    document.getElementById('flight-image').classList.remove('hidden');
+                    document.getElementById('cam-status-label').innerText = "Capturada";
+                    document.getElementById('cam-status-label').className = "text-emerald-400 text-sm font-bold uppercase";
+                    document.getElementById('rx-bar').style.width = "100%";
+                    document.getElementById('cam-alt').innerText = data.alt.toFixed(1);
+                } else {
+                    // Modo WAITING
+                    document.getElementById('rx-bar').style.width = "0%";
+                    document.getElementById('cam-status-label').innerText = "En Espera";
+                    document.getElementById('cam-status-label').className = "text-slate-400 text-sm font-bold uppercase";
+                }
+
+                // 3. Actualizar Gráfica de Altitud
                 altChart.data.labels.push(tiempo++);
                 altChart.data.datasets[0].data.push(data.alt);
                 
-                // Efecto de "rodillo" para que la gráfica no se apriete
                 if (altChart.data.labels.length > maxPuntosGrafica) {
                     altChart.data.labels.shift();
                     altChart.data.datasets[0].data.shift();
